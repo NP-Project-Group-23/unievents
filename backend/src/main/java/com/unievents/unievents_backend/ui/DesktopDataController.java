@@ -88,6 +88,10 @@ public final class DesktopDataController implements AutoCloseable {
         return send("DELETE_EVENT", json.createObjectNode().put("eventId", eventId));
     }
 
+    public CompletableFuture<ResponseEnvelope> getMetrics() {
+        return send("GET_METRICS", json.createObjectNode());
+    }
+
     public synchronized CompletableFuture<ResponseEnvelope> watchSeats(long eventId, int page, int size,
             Consumer<ResponseEnvelope> consumer) {
         Objects.requireNonNull(consumer, "consumer must not be null");

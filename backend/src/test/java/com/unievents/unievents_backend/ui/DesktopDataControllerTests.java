@@ -38,9 +38,10 @@ class DesktopDataControllerTests {
             controller.createEvent("Title", "Description", "Hall", "2030-01-01T10:00:00Z", 40).join();
             controller.updateEvent(9, "Updated", "", "New hall", "2030-01-02T10:00:00Z").join();
             controller.deleteEvent(9).join();
+            controller.getMetrics().join();
         }
         assertEquals(List.of("LIST_EVENTS", "GET_SEATS", "BOOK_SEAT", "MY_BOOKINGS",
-            "CREATE_EVENT", "UPDATE_EVENT", "DELETE_EVENT"), requests.stream().map(RequestEnvelope::type).toList());
+            "CREATE_EVENT", "UPDATE_EVENT", "DELETE_EVENT", "GET_METRICS"), requests.stream().map(RequestEnvelope::type).toList());
         assertTrue(requests.stream().allMatch(request -> "desktop-token".equals(request.token())));
         assertEquals(2, requests.get(0).payload().path("page").asInt());
         assertEquals(12, requests.get(2).payload().path("seatId").asLong());
@@ -146,8 +147,110 @@ class DesktopDataControllerTests {
             coordinator.getLoginView().getOnLoginSuccess().accept("desktop-token", login);
             assertEquals(AuthUiCoordinator.ViewType.DASHBOARD, coordinator.getCurrentViewType());
             assertSame(coordinator.getDashboardView(), coordinator.getCurrentView());
-            assertEquals(3, ((TabPane) coordinator.getDashboardView().getCenter()).getTabs().size());
+            TabPane adminTabs = (TabPane) coordinator.getDashboardView().getCenter();
+            assertEquals(4, adminTabs.getTabs().size());
+            assertEquals("Network Monitor", adminTabs.getTabs().get(3).getText());
             coordinator.getDashboardView().close();
+
+            var studentCoordinator = new AuthUiCoordinator(tcp, json);
+            var studentLogin = json.createObjectNode().put("userId", 6).put("name", "Student")
+                .put("email", "student@test").put("role", "STUDENT");
+            studentCoordinator.getLoginView().getOnLoginSuccess().accept("student-token", studentLogin);
+            TabPane studentTabs = (TabPane) studentCoordinator.getDashboardView().getCenter();
+            assertEquals(2, studentTabs.getTabs().size());
+            assertNull(studentCoordinator.getDashboardView().getMonitorTab());
+            studentCoordinator.getDashboardView().close();
+        });
+    }
+
+    @Test
+    void networkMonitorPopulatesGenuineMetricsAndEventsOnSelection() throws Exception {
+        TcpClient tcp = mock(TcpClient.class);
+        when(tcp.getState()).thenReturn(com.unievents.unievents_backend.network.client.ConnectionState.CONNECTED);
+        when(tcp.sendAsync(any())).thenAnswer(invocation -> {
+            RequestEnvelope request = invocation.getArgument(0);
+            var data = json.createObjectNode();
+            if ("GET_METRICS".equals(request.type())) {
+                data.put("timestamp", "2026-12-01T08:00:00Z")
+                    .put("activeWorkers", 4)
+                    .put("currentPoolSize", 10)
+                    .put("corePoolSize", 10)
+                    .put("maxPoolSize", 20)
+                    .put("queuedTasks", 3)
+                    .put("queueRemainingCapacity", 47)
+                    .put("totalSubmittedTasks", 25)
+                    .put("totalCompletedTasks", 21)
+                    .put("totalRejectedTasks", 1)
+                    .put("activeConnections", 6)
+                    .put("peakActiveWorkers", 8)
+                    .put("averageExecutionTimeMs", 14.5)
+                    .put("maxExecutionTimeMs", 42)
+                    .put("state", "RUNNING");
+                var events = data.putArray("recentEvents");
+                events.addObject()
+                    .put("timestamp", "2026-12-01T08:00:00Z")
+                    .put("eventType", "OVERLOAD_REJECTED")
+                    .put("message", "Rejected client: conn-9")
+                    .put("details", "SERVER_OVERLOAD");
+            } else {
+                data.putArray("items");
+                data.put("page", 0).put("size", 100).put("totalElements", 0).put("totalPages", 0);
+            }
+            return CompletableFuture.completedFuture(ResponseEnvelope.success(request.requestId(), data));
+        });
+
+        var dashboardRef = new java.util.concurrent.atomic.AtomicReference<DesktopDashboardView>();
+        JavaFxTestHelper.runAndWait(() -> {
+            var dashboard = new DesktopDashboardView(tcp, session(Role.ADMIN), json);
+            dashboardRef.set(dashboard);
+            assertEquals("—", dashboard.getWorkersValueLabel().getText());
+            TabPane tabs = (TabPane) dashboard.getCenter();
+            tabs.getSelectionModel().select(dashboard.getMonitorTab());
+        });
+        dashboardRef.get().refreshMetrics().join();
+        JavaFxTestHelper.runAndWait(() -> {
+            var dashboard = dashboardRef.get();
+            assertEquals("RUNNING", dashboard.getMonitorStateBadge().getText());
+            assertEquals("4 / 20", dashboard.getWorkersValueLabel().getText());
+            assertEquals("3 / 50", dashboard.getQueueValueLabel().getText());
+            assertEquals("6", dashboard.getConnectionsValueLabel().getText());
+            assertEquals("21 completed", dashboard.getTasksValueLabel().getText());
+            assertEquals("OVERLOAD (1)", dashboard.getBackpressureValueLabel().getText());
+            assertEquals(1, dashboard.getMonitorEventsList().getItems().size());
+            assertTrue(dashboard.getMonitorEventsList().getItems().getFirst().contains("OVERLOAD_REJECTED"));
+            assertFalse(dashboard.getMonitorErrorLabel().isVisible());
+            dashboard.close();
+        });
+    }
+
+    @Test
+    void networkMonitorDisplaysErrorWithoutFabricatingMetricsOnFailure() throws Exception {
+        TcpClient tcp = mock(TcpClient.class);
+        when(tcp.getState()).thenReturn(com.unievents.unievents_backend.network.client.ConnectionState.CONNECTED);
+        when(tcp.sendAsync(any())).thenAnswer(invocation -> {
+            RequestEnvelope request = invocation.getArgument(0);
+            if ("GET_METRICS".equals(request.type())) {
+                return CompletableFuture.completedFuture(ResponseEnvelope.error(
+                    request.requestId(),
+                    com.unievents.unievents_backend.network.protocol.ErrorCode.FORBIDDEN,
+                    "Administrator privilege required."));
+            }
+            var data = json.createObjectNode();
+            data.putArray("items");
+            data.put("page", 0).put("size", 100).put("totalElements", 0).put("totalPages", 0);
+            return CompletableFuture.completedFuture(ResponseEnvelope.success(request.requestId(), data));
+        });
+
+        var dashboardRef = new java.util.concurrent.atomic.AtomicReference<DesktopDashboardView>();
+        JavaFxTestHelper.runAndWait(() -> dashboardRef.set(new DesktopDashboardView(tcp, session(Role.ADMIN), json)));
+        dashboardRef.get().refreshMetrics().join();
+        JavaFxTestHelper.runAndWait(() -> {
+            var dashboard = dashboardRef.get();
+            assertTrue(dashboard.getMonitorErrorLabel().isVisible());
+            assertEquals("Administrator privilege required.", dashboard.getMonitorErrorLabel().getText());
+            assertEquals("—", dashboard.getWorkersValueLabel().getText());
+            assertEquals("OFFLINE", dashboard.getMonitorStateBadge().getText());
+            dashboard.close();
         });
     }
 
