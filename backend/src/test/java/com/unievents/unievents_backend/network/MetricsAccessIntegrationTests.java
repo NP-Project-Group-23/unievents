@@ -44,6 +44,7 @@ class MetricsAccessIntegrationTests {
             assertTrue(response.data().path("activeConnections").asLong() >= 1);
             assertTrue(response.data().path("totalSubmittedTasks").asLong() >= 1);
             assertNotNull(Instant.parse(response.data().path("timestamp").asText()));
+            assertTrue(response.data().path("recentEvents").isArray());
             assertFalse(JSON.valueToTree(response).has("type"));
             assertEquals("UNAUTHENTICATED",client.sendSync(RequestEnvelope.of("GET_METRICS",null)).errorCode());
             sessions.invalidateSession(admin);
