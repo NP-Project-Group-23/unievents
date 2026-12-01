@@ -6,9 +6,11 @@ import com.unievents.unievents_backend.booking.BookingCommitted;
 import com.unievents.unievents_backend.domain.service.SessionManager;
 import com.unievents.unievents_backend.event.EventRepository;
 import jakarta.annotation.PreDestroy;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
+import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -42,19 +44,31 @@ public class UdpSubscriptionManager {
         thread.setDaemon(true);
         return thread;
     });
-    private final DatagramSocket socket;
+    // Blocking mode on purpose: only the dedicated worker sends, and waiting briefly for buffer space is better
+    // than the silent drop (send() == 0) of non-blocking mode.
+    private final DatagramChannel channel;
 
     public UdpSubscriptionManager(EventRepository events, SessionManager sessions,
-            @Value("${UDP_SUBSCRIPTION_TTL_SECONDS:60}") long ttlSeconds) throws java.net.SocketException {
+            @Value("${UDP_SUBSCRIPTION_TTL_SECONDS:60}") long ttlSeconds) throws IOException {
         this.events = events;
         this.sessions = sessions;
         this.ttl = Duration.ofSeconds(Math.max(1, ttlSeconds));
-        this.socket = new DatagramSocket();
+        this.channel = DatagramChannel.open();
         worker.scheduleAtFixedRate(this::pruneSafely, 1, 1, TimeUnit.SECONDS);
     }
 
-    public synchronized SubscriptionResult subscribe(String token, Long userId, Long eventId, InetAddress address, int port) {
+    public SubscriptionResult subscribe(String token, Long userId, Long eventId, InetAddress address, int port) {
+        // Database access stays outside the monitor: a slow query must not stall logout, pruning or UDP sends.
         if (!events.existsById(eventId)) throw new SubscriptionException("EVENT_NOT_FOUND", "Event not found.");
+        return register(token, userId, eventId, address, port);
+    }
+
+    private synchronized SubscriptionResult register(String token, Long userId, Long eventId,
+            InetAddress address, int port) {
+        // The session may have ended during the query. Logout invalidates it before calling removeSession(),
+        // so checking under the monitor means a subscription is either refused here or removed there.
+        if (!sessions.isActive(token))
+            throw new SubscriptionException("UNAUTHENTICATED", "A valid session token is required.");
         Instant expiresAt = Instant.now().plus(ttl);
         String endpointKey = token + '|' + eventId + '|' + address.getHostAddress() + '|' + port;
         String id = idByEndpoint.compute(endpointKey, (key, existingId) -> {
@@ -65,13 +79,16 @@ public class UdpSubscriptionManager {
         return new SubscriptionResult(id, eventId, expiresAt, streamId);
     }
 
-    public boolean unsubscribe(String token, String subscriptionId) {
+    // All mutations of byId/idByEndpoint share this monitor so that a renewal in register() can never
+    // interleave with prune()/remove() and leave an active subscription without its endpoint mapping
+    // (which would make the next renewal mint a duplicate subscription for the same endpoint).
+    public synchronized boolean unsubscribe(String token, String subscriptionId) {
         UdpSubscription current = byId.get(subscriptionId);
         if (current == null || !current.token().equals(token)) return false;
         return remove(current);
     }
 
-    public void removeSession(String token) {
+    public synchronized void removeSession(String token) {
         if (token == null) return;
         byId.values().stream().filter(value -> token.equals(value.token())).toList().forEach(this::remove);
     }
@@ -111,7 +128,7 @@ public class UdpSubscriptionManager {
             message.put("timestamp", event.committedAt().toString());
             byte[] bytes = JSON.writeValueAsBytes(message);
             if (bytes.length > MAX_DATAGRAM_BYTES) throw new IllegalStateException("UDP notification exceeds 1200 bytes");
-            socket.send(new DatagramPacket(bytes, bytes.length, target.address(), target.port()));
+            channel.send(ByteBuffer.wrap(bytes), new InetSocketAddress(target.address(), target.port()));
         } catch (Exception ex) {
             log.warn("UDP delivery failed for subscription {}: {}", target.subscriptionId(), ex.getMessage());
         }
@@ -121,7 +138,7 @@ public class UdpSubscriptionManager {
         try { prune(); } catch (RuntimeException ex) { log.warn("UDP subscription cleanup failed", ex); }
     }
 
-    private void prune() {
+    private synchronized void prune() {
         Instant now = Instant.now();
         byId.values().stream()
             .filter(value -> value.isExpired(now) || !sessions.isActive(value.token()))
@@ -137,7 +154,7 @@ public class UdpSubscriptionManager {
     @PreDestroy
     void close() {
         worker.shutdownNow();
-        socket.close();
+        try { channel.close(); } catch (IOException ex) { log.debug("UDP channel cleanup failed: {}", ex.getMessage()); }
         byId.clear();
         idByEndpoint.clear();
     }

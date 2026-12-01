@@ -41,6 +41,16 @@ class UdpSeatChangeListenerTests {
         }
     }
 
+    @Test
+    void nullCallbackIsRejectedBeforeASocketIsOpened() {
+        try (var sockets = org.mockito.Mockito.mockConstruction(DatagramSocket.class);
+             var channels = org.mockito.Mockito.mockStatic(java.nio.channels.DatagramChannel.class)) {
+            assertThrows(NullPointerException.class, () -> new UdpSeatChangeListener(0, null));
+            assertTrue(sockets.constructed().isEmpty());
+            channels.verifyNoInteractions();
+        }
+    }
+
     private byte[] message(String subscription, String stream, long sequence) throws Exception {
         var node = json.createObjectNode().put("type", "SEAT_CHANGED")
             .put("subscriptionId", subscription).put("streamId", stream)

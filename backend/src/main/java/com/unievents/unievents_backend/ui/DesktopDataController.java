@@ -9,7 +9,7 @@ import com.unievents.unievents_backend.network.client.ConnectionListener;
 import com.unievents.unievents_backend.network.client.ConnectionState;
 import com.unievents.unievents_backend.network.protocol.RequestEnvelope;
 import com.unievents.unievents_backend.network.protocol.ResponseEnvelope;
-import java.net.SocketException;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -32,10 +32,9 @@ public final class DesktopDataController implements AutoCloseable {
         thread.setDaemon(true);
         return thread;
     });
-    private UdpSeatChangeListener udp;
     private ScheduledFuture<?> renewal;
     private ScheduledFuture<?> reconciliation;
-    private volatile String subscriptionId;
+    private volatile Watch watch;
     private volatile Long watchedEventId;
     private volatile int watchedPage;
     private volatile int watchedSize;
@@ -91,31 +90,34 @@ public final class DesktopDataController implements AutoCloseable {
 
     public synchronized CompletableFuture<ResponseEnvelope> watchSeats(long eventId, int page, int size,
             Consumer<ResponseEnvelope> consumer) {
+        Objects.requireNonNull(consumer, "consumer must not be null");
         stopWatching();
-        watchedEventId = eventId;
-        watchedPage = page;
-        watchedSize = size;
-        seatConsumer = Objects.requireNonNull(consumer);
+        UdpSeatChangeListener listener;
         try {
-            udp = new UdpSeatChangeListener(0, ignored -> refreshWatchedSeats());
-            udp.start();
-        } catch (SocketException ex) {
+            listener = new UdpSeatChangeListener(0, ignored -> refreshWatchedSeats());
+        } catch (IOException ex) {
             return CompletableFuture.failedFuture(ex);
         }
-        CompletableFuture<ResponseEnvelope> initial = refreshWatchedSeats();
-        subscribe().thenAccept(response -> {
-            UdpSeatChangeListener listener = udp;
-            if (response != null && response.isSuccess() && listener != null) {
-                subscriptionId = response.data().path("subscriptionId").asText();
-                listener.setSubscriptionId(subscriptionId);
-                refreshWatchedSeats();
-            }
-        });
-        renewal = scheduler.scheduleAtFixedRate(this::subscribeSafely, renewalInterval.toMillis(),
-            renewalInterval.toMillis(), TimeUnit.MILLISECONDS);
-        reconciliation = scheduler.scheduleAtFixedRate(this::refreshWatchedSeats, reconciliationInterval.toMillis(),
-            reconciliationInterval.toMillis(), TimeUnit.MILLISECONDS);
-        return initial;
+        try {
+            watchedEventId = eventId;
+            watchedPage = page;
+            watchedSize = size;
+            seatConsumer = consumer;
+            watch = new Watch(eventId, listener);
+            listener.start();
+            CompletableFuture<ResponseEnvelope> initial = refreshWatchedSeats();
+            renewSubscriptionSafely();
+            renewal = scheduler.scheduleAtFixedRate(this::renewSubscriptionSafely, renewalInterval.toMillis(),
+                renewalInterval.toMillis(), TimeUnit.MILLISECONDS);
+            reconciliation = scheduler.scheduleAtFixedRate(this::refreshWatchedSeatsSafely,
+                reconciliationInterval.toMillis(), reconciliationInterval.toMillis(), TimeUnit.MILLISECONDS);
+            return initial;
+        } catch (RuntimeException ex) {
+            // Roll back a half-started watch so its UDP socket, timers and subscription do not leak.
+            listener.close();
+            stopWatching();
+            return CompletableFuture.failedFuture(ex);
+        }
     }
 
     public synchronized void changeSeatPage(int page) {
@@ -124,29 +126,152 @@ public final class DesktopDataController implements AutoCloseable {
         refreshWatchedSeats();
     }
 
-    private CompletableFuture<ResponseEnvelope> subscribe() {
-        UdpSeatChangeListener listener = udp;
-        Long eventId = watchedEventId;
-        if (listener == null || eventId == null) return CompletableFuture.completedFuture(null);
-        ObjectNode payload = json.createObjectNode().put("eventId", eventId).put("udpPort", listener.getLocalPort());
-        return send("SUBSCRIBE_EVENT", payload);
-    }
-
-    private void subscribeSafely() {
-        subscribe().exceptionally(ignored -> null);
-    }
-
-    private CompletableFuture<ResponseEnvelope> refreshWatchedSeats() {
-        Long eventId = watchedEventId;
-        Consumer<ResponseEnvelope> consumer = seatConsumer;
-        if (eventId == null || consumer == null) return CompletableFuture.completedFuture(null);
-        return getSeats(eventId, watchedPage, watchedSize).thenApply(response -> {
-            consumer.accept(response);
+    /**
+     * Sends SUBSCRIBE_EVENT for the current watch. The same request is used for the first subscription,
+     * periodic renewal and post-reconnect recovery; whichever subscription ID the server returns is adopted,
+     * because the server issues a new ID whenever the previous one expired or was pruned.
+     */
+    CompletableFuture<ResponseEnvelope> renewSubscription() {
+        Watch target;
+        long requestNumber;
+        synchronized (this) {
+            target = watch;
+            if (target == null) return CompletableFuture.completedFuture(null);
+            requestNumber = ++target.lastRequested;
+        }
+        ObjectNode payload = json.createObjectNode().put("eventId", target.eventId)
+            .put("udpPort", target.udpPort);
+        return send("SUBSCRIBE_EVENT", payload).thenApply(response -> {
+            applySubscription(target, requestNumber, response);
             return response;
-        }).exceptionally(ex -> {
-            consumer.accept(null);
-            return null;
         });
+    }
+
+    private void renewSubscriptionSafely() {
+        try {
+            renewSubscription().exceptionally(ignored -> null);
+        } catch (RuntimeException ignored) {
+            // A throwing scheduled task would silently cancel all future renewals; retry on the next tick.
+        }
+    }
+
+    private void applySubscription(Watch target, long requestNumber, ResponseEnvelope response) {
+        if (response == null || !response.isSuccess() || response.data() == null) return;
+        String issued = response.data().path("subscriptionId").asText("").strip();
+        if (issued.isEmpty()) return;
+        String release = null;
+        boolean changed = false;
+        synchronized (this) {
+            if (target != watch) {
+                // The user switched events or closed the view while this request was in flight:
+                // the server-side subscription now targets a closed UDP port, so release it. The exception is
+                // a current watch that reuses the same event and port: the server keeps one ID per endpoint,
+                // so this ID may be the live one, even if that watch's own response has not arrived yet.
+                if (watch == null || !(issued.equals(watch.subscriptionId) || target.sameEndpoint(watch)))
+                    release = issued;
+            } else if (requestNumber > target.lastApplied) {
+                target.lastApplied = requestNumber;
+                if (!issued.equals(target.subscriptionId)) {
+                    release = target.subscriptionId;
+                    target.subscriptionId = issued;
+                    target.listener.setSubscriptionId(issued);
+                    changed = true;
+                }
+            }
+        }
+        unsubscribe(release);
+        // UDP hints may have been missed while no valid subscription was registered: reconcile over TCP.
+        if (changed) refreshWatchedSeats();
+    }
+
+    private void unsubscribe(String id) {
+        if (id == null || !sessions.isAuthenticated()) return;
+        try {
+            send("UNSUBSCRIBE_EVENT", json.createObjectNode().put("subscriptionId", id)).exceptionally(ignored -> null);
+        } catch (RuntimeException ignored) {
+            // Best effort: a transport failure must not abort local cleanup; the server TTL is the backstop.
+        }
+    }
+
+    /** Subscription ID currently used to accept UDP hints, or {@code null} when none is registered. */
+    synchronized String activeSubscriptionId() {
+        return watch != null ? watch.subscriptionId : null;
+    }
+
+    /**
+     * Coalesces refreshes: at most one GET_SEATS is in flight per watch. A request made meanwhile (UDP hint,
+     * timer, page change, reconnect) is remembered and served by exactly one follow-up, because the snapshot
+     * already in flight may predate the change that caused it.
+     */
+    private CompletableFuture<ResponseEnvelope> refreshWatchedSeats() {
+        Watch target;
+        synchronized (this) {
+            target = watch;
+            if (target == null) return CompletableFuture.completedFuture(null);
+            if (target.refreshing) {
+                if (target.followUp == null) target.followUp = new CompletableFuture<>();
+                return target.followUp;
+            }
+            target.refreshing = true;
+        }
+        return startRefresh(target, new CompletableFuture<>());
+    }
+
+    private CompletableFuture<ResponseEnvelope> startRefresh(Watch target, CompletableFuture<ResponseEnvelope> result) {
+        int page;
+        int size;
+        Consumer<ResponseEnvelope> consumer;
+        synchronized (this) {
+            page = watchedPage;
+            size = watchedSize;
+            consumer = seatConsumer;
+        }
+        CompletableFuture<ResponseEnvelope> request;
+        try {
+            request = getSeats(target.eventId, page, size);
+        } catch (RuntimeException ex) {
+            finishRefresh(target);
+            throw ex;
+        }
+        request.whenComplete((response, error) -> {
+            try {
+                // Drop snapshots of a previous event or page; a page change has already queued its own refresh.
+                if (target == watch && page == watchedPage) consumer.accept(error == null ? response : null);
+            } finally {
+                finishRefresh(target);
+                result.complete(error == null ? response : null);
+            }
+        });
+        return result;
+    }
+
+    private void finishRefresh(Watch target) {
+        CompletableFuture<ResponseEnvelope> next;
+        boolean current;
+        synchronized (this) {
+            next = target.followUp;
+            target.followUp = null;
+            current = target == watch;
+            target.refreshing = next != null && current;
+        }
+        if (next == null) return;
+        if (!current) {
+            next.complete(null);
+            return;
+        }
+        try {
+            startRefresh(target, next);
+        } catch (RuntimeException ex) {
+            next.completeExceptionally(ex);
+        }
+    }
+
+    private void refreshWatchedSeatsSafely() {
+        try {
+            refreshWatchedSeats();
+        } catch (RuntimeException ignored) {
+            // A throwing scheduled task would silently cancel all future reconciliation; retry on the next tick.
+        }
     }
 
     public synchronized void stopWatching() {
@@ -154,15 +279,37 @@ public final class DesktopDataController implements AutoCloseable {
         if (reconciliation != null) reconciliation.cancel(false);
         renewal = null;
         reconciliation = null;
-        String oldId = subscriptionId;
-        subscriptionId = null;
-        if (oldId != null && sessions.isAuthenticated()) {
-            send("UNSUBSCRIBE_EVENT", json.createObjectNode().put("subscriptionId", oldId)).exceptionally(ignored -> null);
-        }
-        if (udp != null) udp.close();
-        udp = null;
+        Watch old = watch;
+        watch = null;
         watchedEventId = null;
         seatConsumer = null;
+        if (old == null) return;
+        old.listener.close();
+        String oldId = old.subscriptionId;
+        old.subscriptionId = null;
+        unsubscribe(oldId);
+    }
+
+    /** State of one watched event; replaced on every switch so late async responses can be recognised. */
+    private static final class Watch {
+        final long eventId;
+        final UdpSeatChangeListener listener;
+        final int udpPort;      // captured while open: a closed socket no longer reports its port
+        String subscriptionId;  // guarded by the controller monitor
+        long lastRequested;     // guarded by the controller monitor
+        long lastApplied;       // guarded by the controller monitor
+        boolean refreshing;     // guarded by the controller monitor
+        CompletableFuture<ResponseEnvelope> followUp; // guarded by the controller monitor
+
+        Watch(long eventId, UdpSeatChangeListener listener) {
+            this.eventId = eventId;
+            this.listener = listener;
+            this.udpPort = listener.getLocalPort();
+        }
+
+        boolean sameEndpoint(Watch other) {
+            return eventId == other.eventId && udpPort == other.udpPort;
+        }
     }
 
     public CompletableFuture<ResponseEnvelope> logout() {
@@ -182,7 +329,7 @@ public final class DesktopDataController implements AutoCloseable {
                 if (callback != null) callback.run();
                 return;
             }
-            subscribeSafely();
+            renewSubscriptionSafely();
             refreshWatchedSeats();
             Runnable callback = onReconnected;
             if (callback != null) callback.run();

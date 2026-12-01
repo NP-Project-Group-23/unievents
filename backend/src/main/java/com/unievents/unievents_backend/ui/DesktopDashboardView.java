@@ -11,13 +11,18 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import javafx.animation.PauseTransition;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
+import javafx.util.Duration;
 
 /** Role-aware desktop shell for events, seats, bookings and administrator event management. */
 public final class DesktopDashboardView extends BorderPane implements AutoCloseable {
@@ -40,6 +45,12 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
     private int seatPage;
     private int seatTotalPages;
     private JsonNode selectedEvent;
+    private final Label seatNotice = new Label();
+    private final PauseTransition seatNoticeTimer = new PauseTransition(Duration.seconds(6));
+    private final Set<String> noticedSeats = new LinkedHashSet<>();
+    private final SeatChangeTracker seatChanges = new SeatChangeTracker();
+    private JsonNode renderedSeats;
+    private int watchGeneration;
     private Runnable onLoggedOut;
 
     public DesktopDashboardView(TcpClient tcp, SessionHolder holder, ObjectMapper mapper) {
@@ -126,7 +137,12 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
         next.setOnAction(event -> changeSeatPage(seatPage + 1));
         HBox paging = new HBox(10, previous, seatPageLabel, next);
         paging.setAlignment(Pos.CENTER);
-        VBox right = new VBox(8, new Label("Select an available seat to book"), scroll, paging);
+        seatNotice.setWrapText(true);
+        seatNotice.setMaxWidth(Double.MAX_VALUE);
+        seatNotice.setStyle("-fx-background-color:#dbeafe;-fx-text-fill:#1e3a8a;-fx-padding:8 12;-fx-background-radius:6;");
+        seatNoticeTimer.setOnFinished(event -> hideSeatNotice());
+        hideSeatNotice();
+        VBox right = new VBox(8, new Label("Select an available seat to book"), seatNotice, scroll, paging);
         right.setPadding(new Insets(16));
         VBox.setVgrow(scroll, Priority.ALWAYS);
         var split = new SplitPane(left, right);
@@ -207,7 +223,9 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
     private void selectEvent(JsonNode event) {
         selectedEvent = event;
         seatPage = 0;
-        busy(data.watchSeats(event.path("eventId").asLong(), seatPage, 100, this::renderSeats))
+        resetSeatTracking();
+        int generation = ++watchGeneration;
+        busy(data.watchSeats(event.path("eventId").asLong(), seatPage, 100, response -> renderSeats(generation, response)))
             .exceptionally(ex -> { showStatus("Unable to start live seat updates.", true); return null; });
     }
 
@@ -226,15 +244,22 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
     private void changeSeatPage(int page) {
         if (page < 0 || page >= Math.max(1, seatTotalPages)) return;
         seatPage = page;
+        resetSeatTracking();
         data.changeSeatPage(page);
     }
 
-    private void renderSeats(ResponseEnvelope response) {
+    private void renderSeats(int generation, ResponseEnvelope response) {
         FxThreadUtils.runOnFxThread(() -> {
+            // Checked here because the user may have switched events while this update waited in the FX queue.
+            if (generation != watchGeneration) return;
             if (response == null || !response.isSuccess()) {
                 showStatus(response != null ? response.errorMessage() : "Seat refresh failed.", true);
                 return;
             }
+            if (response.data().path("page").asInt() != seatPage) return;
+            notifySeatsTaken(seatChanges.snapshot(response.data().path("items")));
+            if (response.data().equals(renderedSeats)) return; // unchanged: keep the existing buttons and focus
+            renderedSeats = response.data();
             seatGrid.getChildren().clear();
             seatTotalPages = response.data().path("totalPages").asInt();
             seatPageLabel.setText("Page " + (response.data().path("page").asInt() + 1) + " of " + Math.max(1, seatTotalPages));
@@ -253,14 +278,50 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
     private void bookSeat(long seatId) {
         if (selectedEvent == null) return;
         if (!confirm("Confirm booking", "Book this seat for “" + selectedEvent.path("title").asText() + "”?")) return;
-        busy(data.book(selectedEvent.path("eventId").asLong(), seatId)).thenAccept(response ->
+        submitBooking(selectedEvent.path("eventId").asLong(), seatId);
+    }
+
+    void submitBooking(long eventId, long seatId) {
+        seatChanges.bookingStarted(seatId);
+        busy(data.book(eventId, seatId)).thenAccept(response ->
             FxThreadUtils.runOnFxThread(() -> {
                 if (response != null && response.isSuccess()) {
+                    seatChanges.bookingSucceeded(seatId);
                     showStatus("Booking confirmed: " + response.data().path("bookingReference").asText(), false);
                     refreshBookings();
                     data.changeSeatPage(seatPage);
-                } else showStatus(response != null ? response.errorMessage() : "Booking failed.", true);
-            })).exceptionally(ex -> { showStatus("Booking request failed.", true); return null; });
+                } else {
+                    notifySeatsTaken(seatChanges.bookingRejected(seatId));
+                    showStatus(response != null ? response.errorMessage() : "Booking failed.", true);
+                }
+            })).exceptionally(ex -> {
+                FxThreadUtils.runOnFxThread(() -> seatChanges.bookingUnknown(seatId));
+                showStatus("Booking request failed.", true);
+                return null;
+            });
+    }
+
+    private void resetSeatTracking() {
+        seatChanges.reset();
+        renderedSeats = null;
+        hideSeatNotice();
+    }
+
+    /** Changes arriving while the banner is visible are merged into it instead of stacking up. */
+    private void notifySeatsTaken(Collection<String> labels) {
+        if (labels.isEmpty() || !noticedSeats.addAll(labels)) return;
+        seatNotice.setText(SeatChangeTracker.message(noticedSeats));
+        seatNotice.setVisible(true);
+        seatNotice.setManaged(true);
+        seatNoticeTimer.playFromStart();
+    }
+
+    private void hideSeatNotice() {
+        seatNoticeTimer.stop();
+        noticedSeats.clear();
+        seatNotice.setText("");
+        seatNotice.setVisible(false);
+        seatNotice.setManaged(false);
     }
 
     private void refreshEvents() {
@@ -353,5 +414,10 @@ public final class DesktopDashboardView extends BorderPane implements AutoClosea
     public FlowPane getSeatGrid() { return seatGrid; }
     public ListView<JsonNode> getBookingList() { return bookingList; }
     public Label getStatusLabel() { return status; }
-    @Override public void close() { data.close(); }
+    Label getSeatNotice() { return seatNotice; }
+    @Override public void close() {
+        watchGeneration++;
+        seatNoticeTimer.stop();
+        data.close();
+    }
 }

@@ -2,36 +2,65 @@ package com.unievents.unievents_backend.network.client;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.unievents.unievents_backend.notification.UdpSubscriptionManager;
+import java.io.Closeable;
 import java.io.IOException;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.SocketException;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.ClosedSelectorException;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Bounded UDP hint listener. Callers must issue GET_SEATS for every delivered signal. */
+/**
+ * Bounded UDP hint listener on a non-blocking {@link DatagramChannel}. One thread waits in
+ * {@link Selector#select()} and drains every queued datagram when the channel becomes readable.
+ * Callers must issue GET_SEATS for every delivered signal.
+ */
 public final class UdpSeatChangeListener implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(UdpSeatChangeListener.class);
     private static final ObjectMapper JSON = new ObjectMapper();
-    private final DatagramSocket socket;
+    private final DatagramChannel channel;
+    private final Selector selector;
+    private final int localPort;
+    // One byte larger than the limit: a datagram that fills the buffer was too large (NIO truncates silently).
+    private final ByteBuffer buffer = ByteBuffer.allocate(UdpSubscriptionManager.MAX_DATAGRAM_BYTES + 1);
     private final Consumer<SeatRefreshSignal> callback;
     private final AtomicReference<String> subscriptionId = new AtomicReference<>();
     private final AtomicBoolean running = new AtomicBoolean();
     private final ConcurrentHashMap<Long, StreamPosition> positions = new ConcurrentHashMap<>();
-    private Thread thread;
 
-    public UdpSeatChangeListener(int port, Consumer<SeatRefreshSignal> callback) throws SocketException {
-        this.socket = new DatagramSocket(port);
+    public UdpSeatChangeListener(int port, Consumer<SeatRefreshSignal> callback) throws IOException {
         this.callback = Objects.requireNonNull(callback, "callback must not be null");
+        DatagramChannel openedChannel = null;
+        Selector openedSelector = null;
+        try {
+            openedChannel = DatagramChannel.open();
+            openedChannel.configureBlocking(false);
+            openedChannel.bind(new InetSocketAddress(port));
+            openedSelector = Selector.open();
+            openedChannel.register(openedSelector, SelectionKey.OP_READ);
+            this.localPort = ((InetSocketAddress) openedChannel.getLocalAddress()).getPort();
+        } catch (IOException | RuntimeException ex) {
+            closeQuietly(openedChannel);
+            closeQuietly(openedSelector);
+            throw ex;
+        }
+        this.channel = openedChannel;
+        this.selector = openedSelector;
     }
 
-    public int getLocalPort() { return socket.getLocalPort(); }
+    public int getLocalPort() { return localPort; }
 
     public void setSubscriptionId(String value) {
         subscriptionId.set(value == null || value.isBlank() ? null : value.strip());
@@ -39,30 +68,57 @@ public final class UdpSeatChangeListener implements AutoCloseable {
     }
 
     public synchronized void start() {
-        if (!running.compareAndSet(false, true)) return;
-        thread = new Thread(this::receiveLoop, "udp-seat-change-listener-" + getLocalPort());
+        if (!channel.isOpen() || !running.compareAndSet(false, true)) return;
+        Thread thread = new Thread(this::selectLoop, "udp-seat-change-listener-" + localPort);
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void receiveLoop() {
+    private void selectLoop() {
+        try {
+            while (running.get()) {
+                selector.select();
+                var keys = selector.selectedKeys().iterator();
+                while (keys.hasNext()) {
+                    SelectionKey key = keys.next();
+                    keys.remove();
+                    if (key.isValid() && key.isReadable()) drain();
+                }
+            }
+        } catch (ClosedSelectorException | ClosedChannelException ex) {
+            log.debug("UDP listener on port {} stopped", localPort);
+        } catch (IOException | RuntimeException ex) {
+            if (running.get()) log.warn("UDP listener on port {} failed: {}", localPort, ex.getMessage());
+        } finally {
+            close();
+        }
+    }
+
+    /** Reads until receive() returns null: one readiness event can stand for many queued datagrams. */
+    private void drain() throws ClosedChannelException {
         while (running.get()) {
-            byte[] bytes = new byte[UdpSubscriptionManager.MAX_DATAGRAM_BYTES + 1];
-            var packet = new DatagramPacket(bytes, bytes.length);
+            buffer.clear();
             try {
-                socket.receive(packet);
-                if (packet.getLength() > UdpSubscriptionManager.MAX_DATAGRAM_BYTES) continue;
-                handle(packet);
-            } catch (SocketException ex) {
-                if (running.get()) log.warn("UDP listener socket failed: {}", ex.getMessage());
+                if (channel.receive(buffer) == null) return;
+            } catch (ClosedChannelException ex) {
+                throw ex;
+            } catch (IOException ex) {
+                log.debug("UDP receive failed: {}", ex.getMessage());
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20)); // a persistent error must not spin
+                return;
+            }
+            buffer.flip();
+            if (buffer.remaining() > UdpSubscriptionManager.MAX_DATAGRAM_BYTES) continue;
+            try {
+                handle(buffer);
             } catch (Exception ex) {
                 log.debug("Ignored invalid UDP seat notification: {}", ex.getMessage());
             }
         }
     }
 
-    private void handle(DatagramPacket packet) throws IOException {
-        var node = JSON.readTree(packet.getData(), packet.getOffset(), packet.getLength());
+    private void handle(ByteBuffer packet) throws IOException {
+        var node = JSON.readTree(packet.array(), packet.arrayOffset() + packet.position(), packet.remaining());
         if (!node.isObject() || !"SEAT_CHANGED".equals(node.path("type").asText())) return;
         String expected = subscriptionId.get();
         String actual = node.path("subscriptionId").asText();
@@ -92,11 +148,24 @@ public final class UdpSeatChangeListener implements AutoCloseable {
         return value;
     }
 
+    /**
+     * Safe from any thread, including the callback. The selector must be closed as well: a registered channel
+     * keeps its port until it is deregistered, and closing the selector both wakes the loop and deregisters it.
+     */
     @Override
     public synchronized void close() {
         running.set(false);
-        socket.close();
-        if (thread != null) thread.interrupt();
+        closeQuietly(channel);
+        closeQuietly(selector);
+    }
+
+    private static void closeQuietly(Closeable resource) {
+        if (resource == null) return;
+        try {
+            resource.close();
+        } catch (IOException ex) {
+            log.debug("UDP listener cleanup failed: {}", ex.getMessage());
+        }
     }
 
     private record StreamPosition(String streamId, long sequence) {}

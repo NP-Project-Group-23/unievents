@@ -140,6 +140,39 @@ class UdpSubscriptionIntegrationTests {
         }
     }
 
+    @Test
+    void expiredSubscriptionIsReissuedWithNewIdAndOnlyTheNewIdIsDelivered() throws Exception {
+        try (var udp = new DatagramSocket(0, InetAddress.getLoopbackAddress()); var tcp = client()) {
+            udp.setSoTimeout(3_000);
+            // Separate event so the per-event UDP sequence counter of other tests is unaffected.
+            Long owner = db.queryForObject("SELECT id FROM app_users WHERE email='one@udp.test'", Long.class);
+            db.update("INSERT INTO events(id,title,description,venue,starts_at,capacity,created_by) "
+                    + "OVERRIDING SYSTEM VALUE VALUES (21,'Reissue Event','','Hall',?,1,?)",
+                OffsetDateTime.now().plusDays(2), owner);
+            Seat seat = seats.saveAndFlush(new Seat(21L, "B1"));
+            var payload = json.createObjectNode().put("eventId", 21).put("udpPort", udp.getLocalPort());
+            String expired = tcp.sendSync(RequestEnvelope.of("SUBSCRIBE_EVENT", firstToken, payload))
+                .data().path("subscriptionId").asText();
+            Thread.sleep(1_100); // TTL is 1s in this context
+            assertEquals(0, subscriptions.activeCount());
+
+            String reissued = tcp.sendSync(RequestEnvelope.of("SUBSCRIBE_EVENT", firstToken, payload))
+                .data().path("subscriptionId").asText();
+            assertNotEquals(expired, reissued, "client must adopt the re-issued ID");
+            assertEquals(1, subscriptions.activeCount(), "no duplicate subscription for the same endpoint");
+            assertFalse(tcp.sendSync(RequestEnvelope.of("UNSUBSCRIBE_EVENT", firstToken,
+                json.createObjectNode().put("subscriptionId", expired))).data().path("removed").asBoolean());
+
+            var booking = tcp.sendSync(RequestEnvelope.of("BOOK_SEAT", firstToken,
+                json.createObjectNode().put("eventId", 21).put("seatId", seat.getId())));
+            assertTrue(booking.isSuccess(), booking.errorMessage());
+            assertEquals(reissued, receive(udp).path("subscriptionId").asText());
+            assertTrue(tcp.sendSync(RequestEnvelope.of("UNSUBSCRIBE_EVENT", firstToken,
+                json.createObjectNode().put("subscriptionId", reissued))).data().path("removed").asBoolean());
+            assertEquals(0, subscriptions.activeCount());
+        }
+    }
+
     private TcpClient client() throws Exception {
         var client = new TcpClient("127.0.0.1", server.getPort(), Duration.ofSeconds(5), false);
         client.connect();
